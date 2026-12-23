@@ -616,6 +616,26 @@ const FALLBACK_MODEL_OPTIONS = [
   { id: 'qwen', label: 'Qwen (Local, private)' },
 ];
 
+// How each QC threshold was worked out (agent/qc_evidence.py), as markdown under the reply.
+const SOURCE_LABELS = {
+  reference: 'reference table',
+  calculated: 'calculated',
+  'from data': "from your data's distribution",
+  default: 'tool default (no evidence found)',
+};
+
+const stepsMarkdown = (steps) => {
+  if (!Array.isArray(steps) || steps.length === 0) return '';
+  const blocks = steps.map((s) => {
+    const lines = [`**${s.parameter} = ${s.value}** · ${SOURCE_LABELS[s.source] || s.source}`, ''];
+    (s.steps || []).forEach((step, i) => lines.push(`${i + 1}. ${step}`));
+    if (s.citation) lines.push('', `*Source: ${s.citation}*`);
+    if (s.note) lines.push('', `> ${s.note}`);
+    return lines.join('\n');
+  });
+  return `\n\n---\n\n#### How each value was worked out\n\n${blocks.join('\n\n')}`;
+};
+
 const Chatbot = (props = null) => {
   // `presetQuestions` historically was the whole props object; keep that alias so
   // the existing preset-question resolution below is unchanged.
@@ -626,6 +646,8 @@ const Chatbot = (props = null) => {
   const lastNonceRef = useRef(null);
   const qcGroupRequest = props?.qcGroupRequest || null;         // {nonce, datasetId, userID, review, ...} from "Run all 4 QC tools"
   const lastQcNonceRef = useRef(null);
+  const explainRequest = props?.explainRequest || null;         // {nonce, processId} from "Explain these QC plots"
+  const lastExplainNonceRef = useRef(null);
 
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
@@ -915,7 +937,7 @@ const Chatbot = (props = null) => {
       });
       const botMessage = {
         role: 'assistant',
-        content: data?.reply || 'Here is my recommendation.',
+        content: (data?.reply || 'Here is my recommendation.') + stepsMarkdown(data?.steps),
         actions: Array.isArray(data?.actions) ? data.actions : [],
       };
       setMessages(prev => [...prev, botMessage]);
@@ -1004,6 +1026,39 @@ const Chatbot = (props = null) => {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [qcGroupRequest]);
+
+  // --- Explain the QC plots of a finished result (task page) -----------------
+  const runExplainQc = async (processId) => {
+    setMessages(prev => [...prev, { role: 'user', content: 'Explain the QC plots of this result.' }]);
+    setIsLoading(true);
+    abortControllerRef.current = new AbortController();
+    try {
+      const { data } = await axios.post(`${CELERY_BACKEND_API}/agent/explain-qc`,
+        { process_id: processId, model: selectedModel },
+        { headers: { 'Content-Type': 'application/json' }, signal: abortControllerRef.current.signal });
+      setMessages(prev => [...prev, { role: 'assistant', content: data?.reply || 'No explanation was returned.' }]);
+    } catch (error) {
+      const content = axios.isCancel(error)
+        ? 'Request canceled by user.'
+        : `Sorry, I could not explain the plots. ${error.response?.data?.detail
+          || (error.response ? `The API service returned an error (HTTP ${error.response.status}).`
+            : 'The API service is not responding. After a restart it can take a few minutes to become ready.')}`;
+      setMessages(prev => [...prev, { role: 'assistant', content }]);
+    } finally {
+      setIsLoading(false);
+      abortControllerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    const req = explainRequest;
+    if (req && req.nonce && req.nonce !== lastExplainNonceRef.current && req.processId) {
+      lastExplainNonceRef.current = req.nonce;
+      setIsMinimized(false);
+      runExplainQc(req.processId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [explainRequest]);
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -1298,6 +1353,12 @@ const Chatbot = (props = null) => {
             {Array.isArray(presetQuestionsList) && presetQuestionsList.map((q, idx) => (
               <SuggestionChip key={idx} onClick={() => {
                 const prompt = q.prompt;
+                if (q.context) {
+                  // Tool-page QC questions: answered by the agent from the dataset and
+                  // reference tables, with an "Apply" button.
+                  runRecommend(prompt, q.context);
+                  return;
+                }
                 setInput(prompt); // Update UI
                 handleSend(prompt); // Trigger API call immediately with the correct text
               }}>

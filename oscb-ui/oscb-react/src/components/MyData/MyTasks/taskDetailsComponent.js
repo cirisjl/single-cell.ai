@@ -264,6 +264,8 @@ function TaskDetailsComponent() {
   const [taskResult, setTaskResult] = useState(null);
   const [processIds, setProcessIds] = useState([]);
   const [presetQuestions, setPresetQuestions] = useState(null);
+  // "Explain these QC plots": the chatbot asks the selected model (agent/qc_explain.py).
+  const [explainRequest, setExplainRequest] = useState(null);
 
   // User/Auth State
   const [uName, setUName] = useState(null);
@@ -842,6 +844,14 @@ function TaskDetailsComponent() {
                   )}
 
                   {/* Static plots */}
+                  {result.process === 'QC' && (result.violin_plot || result.scatter_plot || result.highest_expr_genes_plot) && (
+                    <Box sx={{ mt: 2, mb: 1 }}>
+                      <Button variant="outlined" size="small"
+                        onClick={() => setExplainRequest({ nonce: Date.now(), processId: result.process_id })}>
+                        Explain these QC plots
+                      </Button>
+                    </Box>
+                  )}
                   {result.violin_plot && <><Typography variant="h5">Violin</Typography><ReactPlotly plot_data={result.violin_plot} /></>}
                   {result.scatter_plot && <><Typography variant="h5">Scatter</Typography><ReactPlotly plot_data={result.scatter_plot} /></>}
                   {result.highest_expr_genes_plot && <><Typography variant="h5">Highest Expression Genes</Typography><ReactPlotly plot_data={result.highest_expr_genes_plot} /></>}
@@ -921,7 +931,7 @@ function TaskDetailsComponent() {
 
       <div className="right-rail">
         <RightRail />
-        <Chatbot presetQuestions={presetQuestions} />
+        <Chatbot presetQuestions={presetQuestions} explainRequest={explainRequest} />
       </div>
     </div>
   );

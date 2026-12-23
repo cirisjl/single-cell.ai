@@ -33,6 +33,8 @@ _DATASET_PROJECTION = {
     "Disease Status (Donor)": 1,
     "Disease Status(Donor)": 1,  # older spelling, kept in case some records use it
     "Development Stage": 1,
+    "Library Construction Method": 1,
+    "Selected Cell Types": 1,
     "info": 1,
     "embeddings": 1,
     "cell_metadata": 1,
@@ -254,6 +256,20 @@ def organ_part(meta: Dict[str, Any]) -> Optional[str]:
     return str(value).strip() if value else None
 
 
+def library_method(meta: Dict[str, Any]) -> Optional[str]:
+    """The library construction method as entered, e.g. "10x 3' v3", or None."""
+    value = _plain(meta.get("Library Construction Method")) if meta else None
+    return str(value).strip() if value else None
+
+
+def tissue_text(meta: Dict[str, Any]) -> str:
+    """Organ part and selected cell types, for matching against reference tables."""
+    if not meta:
+        return ""
+    return " ".join(str(_plain(meta.get(k))) for k in ("Organ Part", "Selected Cell Types")
+                    if _plain(meta.get(k)))
+
+
 def _list(values: List[Any], limit: int) -> str:
     shown = ", ".join(str(v) for v in values[:limit])
     return shown + (f", … ({len(values)} in total)" if len(values) > limit else "")
@@ -268,8 +284,10 @@ def summarize_metadata(meta: Dict[str, Any]) -> str:
     if species_name(meta):
         parts.append(f"Species: {species_name(meta)}")
     for label, key in [("Organ/Tissue", "Organ Part"),
+                       ("Selected cell types", "Selected Cell Types"),
                        ("Disease status (donor)", "Disease Status (Donor)"),
-                       ("Development stage", "Development Stage")]:
+                       ("Development stage", "Development Stage"),
+                       ("Library construction method", "Library Construction Method")]:
         if _plain(meta.get(key)):
             parts.append(f"{label}: {_plain(meta[key])}")
 

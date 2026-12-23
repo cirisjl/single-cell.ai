@@ -56,15 +56,17 @@ RunSeuratQC <- function(input, output, unique_id, adata_path=NULL, assay='RNA', 
             
             # Calculate the percentage of mitocondrial per cell and add to the metadata.
             RedisInfo(unique_id, "Calculating the percentage of mitocondrial per cell and add to the metadata.")
-            if(! "percent.mt" %in% names(x = srat[[]])) srat[["percent.mt"]] <- PercentageFeatureSet(srat, pattern = "^MT-")
+            # Patterns match either case: human genes are upper case (MT-CO1), mouse genes
+            # are not (mt-Co1). An upper-case-only pattern gives 0% for every mouse cell.
+            if(! "percent.mt" %in% names(x = srat[[]])) srat[["percent.mt"]] <- PercentageFeatureSet(srat, pattern = "^[Mm][Tt]-")
             # Calculate the proportion gene expression that comes from ribosomal proteins.
             RedisInfo(unique_id, "Calculating the proportion gene expression that comes from ribosomal proteins.")
-            if(! "percent.rb" %in% names(x = srat[[]])) srat[["percent.rb"]] <- PercentageFeatureSet(srat, pattern = "^RP[SL]")
+            if(! "percent.rb" %in% names(x = srat[[]])) srat[["percent.rb"]] <- PercentageFeatureSet(srat, pattern = "^[Rr][Pp][SsLl]")
 
             # Percentage hemoglobin genes - includes all genes starting with HB except HBP.
             RedisInfo(unique_id, "Calculating the percentage hemoglobin genes - includes all genes starting with HB except HBP.")
-            if(! "percent.hb" %in% names(x = srat[[]])) srat[["percent.hb"]] <- PercentageFeatureSet(srat, pattern = "^HB[^(P)]")
-            if(! "percent.plat" %in% names(x = srat[[]])) srat[["percent.plat"]] <- PercentageFeatureSet(srat, pattern = "PECAM1|PF4")
+            if(! "percent.hb" %in% names(x = srat[[]])) srat[["percent.hb"]] <- PercentageFeatureSet(srat, pattern = "^[Hh][Bb][^(Pp)]")
+            if(! "percent.plat" %in% names(x = srat[[]])) srat[["percent.plat"]] <- PercentageFeatureSet(srat, pattern = "[Pp][Ee][Cc][Aa][Mm]1|[Pp][Ff]4")
 
             RedisInfo(unique_id, "Filtering low quality genes/cells.")
             # Compare each cell's values here: subset(subset = ...) only finds variables

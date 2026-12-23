@@ -20,6 +20,9 @@ class RecommendContext(BaseModel):
     method: Optional[str] = None         # e.g. "quality_control_scanpy" (schema file name)
     datasetId: Optional[str] = None      # e.g. "DS-123" or "U-abc"
     formData: Optional[Dict[str, Any]] = None  # current form values (the `.parameters` object)
+    # Only these settings, e.g. ["min_genes", "max_genes"] from a suggested question;
+    # None means every setting of the tool.
+    focus: Optional[List[str]] = None
 
 
 class RecommendRequest(BaseModel):
@@ -49,6 +52,15 @@ class RecommendResponse(BaseModel):
     source: Optional[str] = None
     # The exact model that answered (e.g. "gpt-5.6-terra"); None for the offline heuristic.
     model: Optional[str] = None
+    # How each QC threshold was worked out (agent/qc_evidence.py), one entry per
+    # setting: {parameter, value, source, steps[], citation, note}.
+    steps: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class ExplainQCRequest(BaseModel):
+    """Explain the plots of a finished QC result (agent/qc_explain.py)."""
+    process_id: str
+    model: Optional[str] = None       # chatbot dropdown value, as in RecommendRequest
 
 
 class QCGroupRequest(BaseModel):

@@ -12,12 +12,17 @@ POST /api/agent/qc-group, POST /api/agent/qc-group/{id}/run,
 GET /api/agent/qc-group/{id}, POST /api/agent/qc-group/{id}/summary
   Agent QC group: the agent picks parameters for all four QC tools and runs each
   as a QC job, then compares the results (see agent/qc_group.py).
+
+POST /api/agent/explain-qc
+  The picked model explains the plots of a finished QC result (agent/qc_explain.py).
 """
 from fastapi import APIRouter, HTTPException
 from fastapi.concurrency import run_in_threadpool
 
-from schemas.agent_schemas import RecommendRequest, RecommendResponse, RecommendContext, QCGroupRequest
-from agent import engine, catalog, providers, qc_group
+from schemas.agent_schemas import (
+    ExplainQCRequest, QCGroupRequest, RecommendContext, RecommendRequest, RecommendResponse,
+)
+from agent import engine, catalog, providers, qc_explain, qc_group
 
 router = APIRouter(prefix="/api/agent", tags=["agent"],
                    responses={404: {"Description": "API Not found"}})
@@ -85,3 +90,16 @@ async def summarize_qc_group(group_id: str, refresh: bool = False) -> dict:
     """The model's comparison and recommendation; 409 until every job has finished.
     ``?refresh=true`` replaces a kept summary with a new one."""
     return await _qc_group_call(qc_group.summarize, group_id, refresh)
+
+
+@router.post("/explain-qc")
+async def explain_qc(req: ExplainQCRequest) -> dict:
+    """Explain a QC result's violin, scatter and top-genes plots: {reply, model, summary}."""
+    try:
+        return await run_in_threadpool(qc_explain.explain, req.process_id, req.model)
+    except qc_explain.NotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except engine.ModelUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc))

@@ -1,0 +1,6 @@
+method,match,rate_pct_per_1000_cells,evidence,source
+10x Chromium GEM-X,gem.?x,,"No multiplet rate for GEM-X chemistry is recorded in this table yet.",
+10x Chromium Next GEM 3' HT v3.1,\bht\b|high.throughput,0.4,"About 0.4% multiplets per 1,000 cells recovered (1,558 multiplets in 18,293 cells).","10x Genomics technical note CG000422 Rev A"
+10x Chromium (standard Next GEM),10x|chromium,0.8,"About 0.8% multiplets per 1,000 cells recovered (931 multiplets in 9,513 cells, standard Single Cell 3' v3.1). Other standard Chromium chemistries are assumed to be similar.","10x Genomics technical note CG000422 Rev A"
+plate-based,smart.?seq|plate|fluidigm|\bc1\b|cel.?seq|mars.?seq|\bfacs\b,,"Cells are sorted into separate wells, so there is no per-1,000-cell rate to calculate.",
+Drop-seq / inDrop,drop.?seq|indrop,,"The rate depends on the cell loading concentration, which is not recorded.",
