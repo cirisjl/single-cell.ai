@@ -84,6 +84,23 @@ def get_dataset_metadata(dataset_id: Optional[str]) -> Dict[str, Any]:
         return {}
 
 
+def get_dataset_record(dataset_id: Optional[str]) -> Dict[str, Any]:
+    """The fields needed to submit a job for a dataset (title, data file path,
+    species, organ part), or {} if the dataset isn't found."""
+    if not dataset_id:
+        return {}
+    try:
+        db = _db()
+        collection = db.user_datasets if dataset_id.split("-")[0] == "U" else db.datasets
+        return collection.find_one(
+            {"Id": dataset_id},
+            {"_id": 0, "Id": 1, "Title": 1, "adata_path": 1, "Species": 1, "Organ Part": 1},
+        ) or {}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[agent.grounding] dataset lookup failed for {dataset_id}: {exc}")
+        return {}
+
+
 def _derive(doc: Dict[str, Any]) -> Dict[str, Any]:
     """Turn raw stored fields into model-friendly ones."""
     if "Disease Status(Donor)" in doc:

@@ -72,8 +72,11 @@ grep("^MT-", rowData(sce)$SYMBOL, value=T) # Check if we can find mitochondrial 
 grep("^RP[LS]", rowData(sce)$SYMBOL, value=T)
 grep("ATP8", rowData(sce)$SYMBOL, value=T) # Quick search for mitochondrial protein ATP8, which is also called MT-ATP8
 ensdb_genes <- genes(get(ENSDB))
-MT_names <- ensdb_genes[seqnames(ensdb_genes) == "MT"]$gene_id
-is_mito <- rownames(sce) %in% MT_names
+MT_genes <- ensdb_genes[seqnames(ensdb_genes) == "MT"]
+# Match by Ensembl ID or by symbol: with idtype SYMBOL the row names are symbols.
+symbols <- if (is.null(rowData(sce)$SYMBOL)) rep(NA_character_, nrow(sce)) else rowData(sce)$SYMBOL
+is_mito <- rownames(sce) %in% MT_genes$gene_id | symbols %in% MT_genes$gene_name |
+  grepl("^mt-", symbols, ignore.case=TRUE)
 table(is_mito)
 ```
 ## Basic QC

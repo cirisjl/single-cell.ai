@@ -127,6 +127,8 @@ services:
       - rabbitmq_password
       - redis_password
       - openai_api_key
+      # The chatbot's Gemini option also drives Recommend parameters.
+      - gemini_api_key
 
   worker:
     build:
@@ -141,11 +143,15 @@ services:
         REDIS_PASSWORD="$$(cat /run/secrets/redis_password)"
         export CELERY_BROKER_URL="amqp://admin:$${RABBITMQ_PASSWORD}@oscb_rabbitmq:5672//"
         export CELERY_RESULT_BACKEND="redis://:$${REDIS_PASSWORD}@oscb_redis:6388/0"
-        exec celery -A main.celery worker --loglevel=info -Q tools,benchmarks,workflows,web --max-tasks-per-child=50 --max-memory-per-child=200000000
+        # Two pool processes (default: one per CPU) so two heavy tools at most run at once;
+        # the second keeps results pages (web queue) answering during a long QC job. A pool
+        # process that grew past WORKER_MAX_MEMORY_KB (default about 3 GB) is replaced after
+        # its task, which frees memory R and Python keep after a tool finishes.
+        exec celery -A main.celery worker --loglevel=info -Q tools,benchmarks,workflows,web --max-tasks-per-child=50 --concurrency=$${WORKER_CONCURRENCY:-2} --max-memory-per-child=$${WORKER_MAX_MEMORY_KB:-3000000}
     env_file:
       - .env 
     deploy:
-      replicas: 3
+      replicas: 1
       # resources:
         # reservations:
           # devices:

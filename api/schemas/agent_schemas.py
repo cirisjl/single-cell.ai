@@ -2,8 +2,8 @@
 
 The response is intentionally shaped as ``{reply, actions[]}`` so the UI stays
 decoupled from the engine behind ``/api/agent/recommend``: whether that engine is
-an OpenAI or Qwen model today or a Deep-Agents pipeline later, the frontend contract is the
-same.
+a GPT, Gemini, Claude or Qwen model today or a Deep-Agents pipeline later, the frontend
+contract is the same.
 """
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, Field
@@ -25,8 +25,8 @@ class RecommendContext(BaseModel):
 class RecommendRequest(BaseModel):
     messages: List[ChatMessage] = []
     context: Optional[RecommendContext] = None
-    # Model picked in the chatbot dropdown: "gpt" | "gemini" | "qwen". "qwen" keeps
-    # the request on the self-hosted model; anything else uses the default engine.
+    # Model picked in the chatbot dropdown: "gpt" | "gemini" | "claude" | "qwen"
+    # (see agent/providers.py). Only that model is called; missing means "gpt".
     model: Optional[str] = None
 
 
@@ -44,7 +44,25 @@ class PrefillAction(BaseModel):
 class RecommendResponse(BaseModel):
     reply: str
     actions: List[PrefillAction] = Field(default_factory=list)
-    # "openai" | "qwen" | "heuristic" | "chat" | "unavailable" — how the answer was produced
+    # "openai" | "gemini" | "claude" | "qwen" | "heuristic" | "chat" | "unavailable"
+    # — how the answer was produced
     source: Optional[str] = None
     # The exact model that answered (e.g. "gpt-5.6-terra"); None for the offline heuristic.
     model: Optional[str] = None
+
+
+class QCGroupRequest(BaseModel):
+    """Start an agent QC group: all four QC tools on one dataset (agent/qc_group.py).
+
+    From the QC tools page the UI sends the selected dataset's details; after an
+    upload it sends only ``datasetId`` and the rest is looked up.
+    """
+    datasetId: str
+    userID: str
+    dataset: Optional[str] = None     # title; looked up when missing
+    input: Optional[str] = None       # data file path; looked up when missing
+    output: Optional[str] = None      # output dir; defaults to <input dir>/quality_control
+    species: Optional[str] = None
+    organ_part: Optional[str] = None
+    model: Optional[str] = None       # chatbot dropdown value, as in RecommendRequest
+    review: bool = False              # True: return the parameters without running anything

@@ -41,7 +41,9 @@ RunSeuratQC <- function(input, output, unique_id, adata_path=NULL, assay='RNA', 
         default_assay <- DefaultAssay(srat)
         RedisInfo(unique_id, paste0("Setting default_assay to ", default_assay))
 
-        if(IsNormalized(srat[[default_assay]]$counts, min_genes=min_genes)){
+        # The default threshold (200), as in the Python QC tools: min_genes counts genes
+        # per cell, and a high value would flag raw counts as normalized.
+        if(IsNormalized(srat[[default_assay]]$counts)){
             RedisError(unique_id, "Seurat QC only takes raw counts, not normalized data.")
             stop("Seurat QC only takes raw counts, not normalized data.")
         }
@@ -65,10 +67,25 @@ RunSeuratQC <- function(input, output, unique_id, adata_path=NULL, assay='RNA', 
             if(! "percent.plat" %in% names(x = srat[[]])) srat[["percent.plat"]] <- PercentageFeatureSet(srat, pattern = "PECAM1|PF4")
 
             RedisInfo(unique_id, "Filtering low quality genes/cells.")
-            srat <- subset(srat, subset = paste0("nFeature_", default_assay) > min_genes & paste0("nCount_", default_assay) > min_UMI_count & percent.mt < percent_mt_max)
-            if(max_genes != 0) srat <- subset(srat, subset = paste0("nFeature_", default_assay) < max_genes)
-            if(max_UMI_count != 0) srat <- subset(srat, subset = paste0("nCount_", default_assay) < max_UMI_count)
-            if(percent_rb_min != 0)  srat <- subset(srat, subset = percent.rb > percent_rb_min)
+            # Compare each cell's values here: subset(subset = ...) only finds variables
+            # named literally in the expression, so a column name built with paste0()
+            # there is compared as text (or, alone, fails with "None of the requested
+            # variables were found").
+            meta <- srat[[]]
+            n_features <- meta[[paste0("nFeature_", default_assay)]]
+            n_counts <- meta[[paste0("nCount_", default_assay)]]
+            keep <- n_features > min_genes & n_counts > min_UMI_count
+            if(!is.null(percent_mt_max)) keep <- keep & meta$percent.mt < percent_mt_max
+            if(max_genes != 0) keep <- keep & n_features < max_genes
+            if(max_UMI_count != 0) keep <- keep & n_counts < max_UMI_count
+            if(percent_rb_min != 0) keep <- keep & meta$percent.rb > percent_rb_min
+            keep[is.na(keep)] <- FALSE  # e.g. percent.mt of a cell without counts
+            RedisInfo(unique_id, paste0(sum(keep), " of ", length(keep), " cells pass the QC filters."))
+            if(!any(keep)) {
+                RedisError(unique_id, "No cells pass the QC filters; loosen min_genes, max_genes or pct_counts_mt.")
+                stop("No cells pass the QC filters; loosen min_genes, max_genes or pct_counts_mt.")
+            }
+            srat <- subset(srat, cells = colnames(srat)[keep])
             RedisInfo(unique_id, "Normalizing dataset using logCP10k.")
             srat <- NormalizeData(srat, normalization.method = "LogNormalize", scale.factor = 10000)
             RedisInfo(unique_id, "Finding variable features.")

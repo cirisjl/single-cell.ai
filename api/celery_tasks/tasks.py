@@ -18,7 +18,8 @@ from benchmarks.run_subset_data import run_subset_data
 from workflows.clustering import run_clustering
 from workflows.integration import run_integration_wf
 from workflows.annotation import run_annotation_wf
-from utils.mongodb import get_pp_results
+from utils.mongodb import get_pp_results, upsert_jobs, jobs_collection
+from datetime import datetime
 from tools.formating.formating import df_to_dict
 from tools.visualization.plot import plot_UMAP_obs, plot_violin, plot_scatter, plot_highest_expr_genes
 from urllib.parse import quote
@@ -35,7 +36,33 @@ def create_qc_task(self, ds_dict:dict):
     return results
 
 
-@shared_task(bind=True, name='tools:create_normalization_task') 
+@shared_task(bind=True, name='tools:create_qc_group_task')
+def create_qc_group_task(self, ds_dict:dict, queued:list=None):
+    """One tool of an agent QC group (agent/qc_group.py). Runs like create_qc_task,
+    then starts the group's next tool, also after a failure, so the four tools run
+    one at a time and one failure doesn't stop the rest.
+
+    `queued`: the tools still to run, as [{"job_id", "ds_dict"}]; each job record
+    already exists (Status "Queued").
+
+    If this process is killed (e.g. out of memory), `finally` never runs; the API
+    then starts the next tool when it notices (agent/qc_group.py:_recover). The
+    `next_sent` flag makes sure only one of them does.
+    """
+    job_id = self.request.id
+    upsert_jobs({"job_id": job_id, "Status": "Processing", "Started on": datetime.now()})
+    try:
+        return run_qc(job_id, ds_dict)
+    finally:
+        claimed = jobs_collection.update_one(
+            {"job_id": job_id, "next_sent": {"$ne": True}}, {"$set": {"next_sent": True}}).modified_count
+        if queued and claimed:
+            next_tool, rest = queued[0], queued[1:]
+            self.app.send_task('tools:create_qc_group_task', args=[next_tool['ds_dict'], rest],
+                               task_id=next_tool['job_id'])
+
+
+@shared_task(bind=True, name='tools:create_normalization_task')
 def create_normalization_task(self, ds_dict:dict):
     job_id = self.request.id
     results = run_normalization(job_id, ds_dict)

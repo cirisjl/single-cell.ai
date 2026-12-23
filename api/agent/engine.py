@@ -1,16 +1,16 @@
 """Recommendation engine.
 
-Primary path: an OpenAI model (``AGENT_MODEL``, default ``gpt-5.6-luna``) via the
-OpenAI SDK, asked to return a JSON object matching :class:`RecommendResponse`. Recommended parameters are then
-re-validated against the tool's own JSON schema before they leave the server.
+The model the user picked in the chatbot (see :mod:`agent.providers`: GPT, Gemini,
+Claude or a self-hosted Qwen) is asked to return a JSON object matching
+:class:`RecommendResponse`. Recommended parameters are then re-validated against
+the tool's own JSON schema before they leave the server.
 
-Private path: when the user selects Qwen, the same prompt goes to a self-hosted
-Qwen model served by Ollama (OpenAI-compatible API), so dataset metadata never
-leaves infrastructure we control. This path never falls back to OpenAI.
+A request only ever goes to the model the user picked. Qwen is the private
+option: dataset metadata never leaves infrastructure we control.
 
-Fallback path: if no ``OPENAI_API_KEY`` is configured (or the call fails), a
-schema-default + metadata heuristic produces a usable recommendation so the whole
-feature is testable offline.
+Fallback path: if the picked model has no API key configured (or the call
+fails), a schema-default + metadata heuristic produces a usable recommendation
+so the whole feature is testable offline.
 
 The engine is deliberately behind a single ``recommend`` function so it can later
 be swapped for a Deep-Agents pipeline without touching the router or the UI.
@@ -18,24 +18,17 @@ be swapped for a Deep-Agents pipeline without touching the router or the UI.
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 import uuid
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from schemas.agent_schemas import (
     ChatMessage, PrefillAction, RecommendContext, RecommendResponse,
 )
-from agent import catalog, grounding, prompt_log
-
-MODEL = os.getenv("AGENT_MODEL", "gpt-5.6-luna")
-
-# Self-hosted Qwen via Ollama. host.docker.internal reaches Ollama running on the
-# Docker host; override OLLAMA_BASE_URL if it runs elsewhere (e.g. a GPU server).
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434/v1")
-QWEN_MODEL = os.getenv("QWEN_MODEL", "qwen3.5:0.8b")
+from agent import catalog, grounding, prompt_log, providers
+from agent.providers import Provider
 
 _SYSTEM = (
     "You are an expert bioinformatician embedded in the OSCB single-cell analysis "
@@ -71,79 +64,8 @@ allowed values for enum fields. `use_default` is set automatically; leave it out
 {schema_text}
 """
 
-
-def _read_api_key():
-    """Resolve the OpenAI key from an env var or a Docker secret file.
-
-    Order: OPENAI_API_KEY env -> OPENAI_API_KEY_FILE -> /run/secrets/openai_api_key
-    (the secret name used in docker-compose). Lets the agent reuse the same key
-    the existing chatbot already ships as a secret, with no extra config.
-    """
-    key = os.getenv("OPENAI_API_KEY")
-    if key and key.strip():
-        return key.strip()
-    candidates = [
-        os.getenv("OPENAI_API_KEY_FILE"),
-        "/run/secrets/openai_api_key",
-        "/run/secrets/openai_api_key.txt",
-    ]
-    for path in candidates:
-        try:
-            if path and os.path.isfile(path):
-                with open(path, "r", encoding="utf-8") as fh:
-                    val = fh.read().strip()
-                    if val:
-                        return val
-        except OSError:
-            continue
-    return None
-
-
-def _client():
-    try:
-        from openai import OpenAI  # imported lazily so the module loads without the dep
-    except ImportError:
-        return None
-    key = _read_api_key()
-    if not key:
-        return None
-    # Bounded timeout + limited retries so a slow/unreachable call fails over to
-    # the heuristic quickly instead of hanging the request.
-    try:
-        timeout = float(os.getenv("AGENT_TIMEOUT", "45"))
-    except ValueError:
-        timeout = 45.0
-    # max_retries=0 so a slow call fails over to the heuristic in one timeout
-    # window instead of doubling.
-    return OpenAI(api_key=key, timeout=timeout, max_retries=0)
-
-
-def _qwen_client():
-    try:
-        from openai import OpenAI
-    except ImportError:
-        return None
-    # Local CPU inference is much slower than the OpenAI API, so allow longer.
-    try:
-        timeout = float(os.getenv("QWEN_TIMEOUT", "180"))
-    except ValueError:
-        timeout = 180.0
-    # Ollama ignores the key, but the SDK requires a non-empty one.
-    return OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama", timeout=timeout, max_retries=0)
-
-
-def _qwen_sampling() -> Dict[str, Any]:
-    """Fixed sampling for Qwen so output doesn't depend on each model's Ollama preset.
-
-    Qwen 3.5 ships with temperature=1 and presence_penalty=1.5, tuned for creative
-    or thinking use. JSON constantly repeats tokens (quotes, colons, key names), so
-    a presence penalty fights the format; a lower temperature keeps it consistent.
-    """
-    try:
-        temperature = float(os.getenv("QWEN_TEMPERATURE", "0.3"))
-    except ValueError:
-        temperature = 0.3
-    return {"temperature": temperature, "presence_penalty": 0}
+# Room for Claude's thinking plus the JSON answer; the answer itself is short.
+_CLAUDE_MAX_TOKENS = 16000
 
 
 def _dump(model) -> Dict[str, Any]:
@@ -152,8 +74,8 @@ def _dump(model) -> Dict[str, Any]:
 
 
 def _parse_json(raw: str) -> Dict[str, Any]:
-    """Parse the model's JSON reply, tolerating <think> blocks or stray text
-    around the object (smaller local models don't always obey JSON mode)."""
+    """Parse the model's JSON reply, tolerating <think> blocks, markdown fences or
+    stray text around the object (not every model has a strict JSON mode)."""
     raw = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.DOTALL).strip()
     try:
         return json.loads(raw or "{}")
@@ -167,14 +89,32 @@ def _parse_json(raw: str) -> Dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # Heuristic fallback
 # --------------------------------------------------------------------------- #
-_OFFLINE_NOTE = ("*(Generated offline from schema defaults — set `OPENAI_API_KEY` on the API "
-                 "service to enable model recommendations.)*")
-_QWEN_OFFLINE_NOTE = ("*(Generated offline from schema defaults — the local Qwen model could "
-                      "not be reached. Check that Ollama is running and `" + QWEN_MODEL + "` is pulled.)*")
+def _offline_note(reason: str) -> str:
+    return f"*(Generated offline from schema defaults — {reason})*"
+
+
+def _no_key_reason(p: Provider) -> str:
+    return (f"no API key is set for {providers.label(p)}. Set `{p.key_env}` on the API "
+            "service to use it.")
+
+
+# 429 rate limit, 503 unavailable (e.g. Gemini "high demand"), 529 Anthropic overloaded.
+_BUSY_STATUSES = {429, 503, 529}
+
+
+def _failed_reason(p: Provider, exc: Optional[Exception] = None) -> str:
+    if p.key == "qwen":
+        return (f"the local Qwen model could not be reached. Check that Ollama is running "
+                f"and `{p.model}` is pulled.")
+    status = getattr(exc, "status_code", None)
+    if status in _BUSY_STATUSES:
+        return (f"{providers.label(p)} is overloaded or rate-limited right now (HTTP {status}). "
+                "Try again in a minute or pick another model.")
+    return f"the request to {providers.label(p)} failed; see the API service logs."
 
 
 def _heuristic(desc: Dict[str, Any], context: RecommendContext,
-               meta: Dict[str, Any], note: str = _OFFLINE_NOTE) -> RecommendResponse:
+               meta: Dict[str, Any], note: str) -> RecommendResponse:
     group_key = desc.get("group_key")
     params: Dict[str, Any] = {}
     group: Dict[str, Any] = {}
@@ -247,16 +187,11 @@ def _sync_use_default(desc: Optional[Dict[str, Any]], params: Dict[str, Any]) ->
 # --------------------------------------------------------------------------- #
 # LLM path
 # --------------------------------------------------------------------------- #
-def _llm(client, messages: List[ChatMessage], context: RecommendContext,
-         desc: Optional[Dict[str, Any]], meta: Dict[str, Any],
-         model: str = MODEL, source: str = "openai",
-         effort: Optional[str] = None,
-         log: Optional[Dict[str, Any]] = None,
-         sampling: Optional[Dict[str, Any]] = None) -> RecommendResponse:
+def _build_prompt(messages: List[ChatMessage], context: RecommendContext,
+                  desc: Optional[Dict[str, Any]], meta: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
+    """The system prompt and the user/assistant turns, shared by every provider."""
     sys_parts = [_SYSTEM, "\n## Dataset\n" + grounding.summarize_metadata(meta)]
-
-    want_actions = desc is not None
-    if want_actions:
+    if desc is not None:
         sys_parts.append("\n## Task\n" + _RESPONSE_INSTRUCTIONS.format(
             category=context.category, method=context.method,
             group_key=desc.get("group_key") or "parameters",
@@ -268,60 +203,106 @@ def _llm(client, messages: List[ChatMessage], context: RecommendContext,
             'JSON object {"reply": "<markdown answer>", "actions": []}.'
         )
 
-    convo = [{"role": "system", "content": "\n".join(sys_parts)}]
-    convo += [{"role": m.role, "content": m.content} for m in messages if m.role in ("user", "assistant")]
-    if not any(m.role == "user" for m in messages) and want_actions:
+    convo = [{"role": m.role, "content": m.content} for m in messages if m.role in ("user", "assistant")]
+    if not any(m["role"] == "user" for m in convo) and desc is not None:
         convo.append({"role": "user",
                       "content": f"Recommend parameter values for {context.method}."})
+    return "\n".join(sys_parts), convo
 
-    create_kwargs = dict(
-        model=model,
-        messages=convo,
-        response_format={"type": "json_object"},
-        **(sampling or {}),
-    )
-    # Parameter-picking doesn't need deep reasoning; low effort keeps latency
-    # low and consistent for the UI. Fall back gracefully if the model/SDK rejects
-    # the arg.
-    if effort is None:
-        # GPT-5.6 models accept none | low | medium | high | xhigh.
-        effort = os.getenv("AGENT_REASONING_EFFORT", "low")
+
+def _with_optional(create: Callable[..., Any], optional: Dict[str, Any], model: str):
+    """Call ``create(**optional)``, dropping an optional setting the model rejects.
+
+    Retrying without e.g. ``reasoning_effort`` uses the model's default, which may
+    be slower; warn so a rejected setting doesn't go unnoticed.
+    """
+    optional = dict(optional)
+    while True:
+        try:
+            return create(**optional)
+        except TypeError:
+            # An older SDK that doesn't know the argument at all.
+            if not optional:
+                raise
+            optional.pop(next(iter(optional)))
+        except Exception as exc:  # noqa: BLE001
+            rejected = next((k for k in optional if k in str(exc)), None)
+            if rejected is None:
+                raise
+            print(f"[agent.engine] WARNING: {model} rejected {rejected}={optional[rejected]!r}; "
+                  "retrying without it. Check this model's settings in .env.")
+            optional.pop(rejected)
+
+
+def _call_openai(client, p: Provider, system: str, convo: List[Dict[str, str]],
+                 log_call: Callable[[Dict[str, Any]], Dict[str, Any]]) -> str:
+    """GPT, Gemini and Qwen: OpenAI Chat Completions (native or compatible API)."""
+    messages = [{"role": "system", "content": system}] + convo
 
     def create(**extra):
-        # Record exactly what is sent and what comes back, for the prompt log.
-        call = {"model": model, "reasoning_effort": extra.get("reasoning_effort"),
-                "response_format": create_kwargs["response_format"],
-                "sampling": sampling, "messages": convo}
-        if log is not None:
-            log["llm_calls"].append(call)
-        started = time.time()
-        try:
-            completion = client.chat.completions.create(**extra, **create_kwargs)
-        except Exception as exc:  # noqa: BLE001
-            call["error"] = repr(exc)
-            raise
-        finally:
-            call["latency_s"] = round(time.time() - started, 2)
+        call = log_call({"reasoning_effort": extra.get("reasoning_effort"),
+                         "response_format": extra.get("response_format"),
+                         "sampling": p.sampling or None, "messages": messages})
+        completion = _timed(call, lambda: client.chat.completions.create(
+            model=p.model, messages=messages, **p.sampling, **extra))
         call["raw_response"] = completion.choices[0].message.content
         call["finish_reason"] = completion.choices[0].finish_reason
         if getattr(completion, "usage", None) is not None:
-            call["usage"] = completion.usage.model_dump()
+            call["usage"] = _dump(completion.usage)
         return completion
 
+    optional = {"reasoning_effort": p.effort, "response_format": {"type": "json_object"}}
+    completion = _with_optional(create, {k: v for k, v in optional.items() if v}, p.model)
+    return completion.choices[0].message.content
+
+
+def _call_anthropic(client, p: Provider, system: str, convo: List[Dict[str, str]],
+                    log_call: Callable[[Dict[str, Any]], Dict[str, Any]]) -> str:
+    """Claude: Anthropic Messages API. JSON comes from the prompt; `_parse_json`
+    copes with fences. Thinking stays on (adaptive); effort sets how much."""
+    def create(**extra):
+        call = log_call({"reasoning_effort": (extra.get("output_config") or {}).get("effort"),
+                         "messages": [{"role": "system", "content": system}] + convo})
+        message = _timed(call, lambda: client.messages.create(
+            model=p.model, max_tokens=_CLAUDE_MAX_TOKENS, system=system, messages=convo, **extra))
+        call["raw_response"] = "".join(b.text for b in message.content if b.type == "text")
+        call["finish_reason"] = message.stop_reason
+        if getattr(message, "usage", None) is not None:
+            call["usage"] = _dump(message.usage)
+        return message
+
+    optional = {"output_config": {"effort": p.effort}} if p.effort else {}
+    message = _with_optional(create, optional, p.model)
+    if message.stop_reason == "refusal":
+        raise RuntimeError(f"{p.model} declined the request")
+    return "".join(b.text for b in message.content if b.type == "text")
+
+
+def _timed(call: Dict[str, Any], fn: Callable[[], Any]):
+    started = time.time()
     try:
-        completion = create(reasoning_effort=effort)
-    except TypeError:
-        completion = create()
+        return fn()
     except Exception as exc:  # noqa: BLE001
-        if "reasoning_effort" in str(exc):
-            # Retrying without the setting uses the model's default effort, which is
-            # slower; warn so a rejected AGENT_REASONING_EFFORT doesn't go unnoticed.
-            print(f"[agent.engine] WARNING: {model} rejected reasoning_effort={effort!r}; "
-                  "retrying with the model default. Set AGENT_REASONING_EFFORT to a supported value.")
-            completion = create()
-        else:
-            raise
-    data = _parse_json(completion.choices[0].message.content)
+        call["error"] = repr(exc)
+        raise
+    finally:
+        call["latency_s"] = round(time.time() - started, 2)
+
+
+def _llm(client, p: Provider, messages: List[ChatMessage], context: RecommendContext,
+         desc: Optional[Dict[str, Any]], meta: Dict[str, Any],
+         log: Optional[Dict[str, Any]] = None) -> RecommendResponse:
+    system, convo = _build_prompt(messages, context, desc, meta)
+
+    def log_call(fields: Dict[str, Any]) -> Dict[str, Any]:
+        # Record exactly what is sent and what comes back, for the prompt log.
+        call = {"model": p.model, "api": p.api, **fields}
+        if log is not None:
+            log["llm_calls"].append(call)
+        return call
+
+    call_api = _call_anthropic if p.api == "anthropic" else _call_openai
+    data = _parse_json(call_api(client, p, system, convo, log_call))
 
     actions: List[PrefillAction] = []
     for a in data.get("actions", []) or []:
@@ -336,8 +317,8 @@ def _llm(client, messages: List[ChatMessage], context: RecommendContext,
     return RecommendResponse(
         reply=data.get("reply", "").strip() or "Here is my recommendation.",
         actions=actions,
-        source=source if want_actions else "chat",
-        model=model,
+        source=p.source if desc is not None else "chat",
+        model=p.model,
     )
 
 
@@ -349,24 +330,59 @@ def _schema_section(context: RecommendContext, desc: Dict[str, Any]) -> str:
     return text
 
 
+class ModelUnavailable(Exception):
+    """The picked model has no key or its call failed; the message says which, for the user."""
+
+
+def complete_json(p: Provider, system: str, user: str, log: Dict[str, Any]) -> Dict[str, Any]:
+    """One request for a JSON answer from provider ``p``, recorded in ``log["llm_calls"]``.
+
+    Used for answers other than parameter recommendations (e.g. the QC group
+    summary). Raises :class:`ModelUnavailable` instead of falling back, because
+    there's no offline version of such an answer.
+    """
+    client = providers.make_client(p)
+    if client is None:
+        raise ModelUnavailable(_no_key_reason(p) if p.key_env and not providers.read_key(p)
+                               else _failed_reason(p))
+
+    def log_call(fields: Dict[str, Any]) -> Dict[str, Any]:
+        call = {"model": p.model, "api": p.api, **fields}
+        log.setdefault("llm_calls", []).append(call)
+        return call
+
+    call_api = _call_anthropic if p.api == "anthropic" else _call_openai
+    try:
+        return _parse_json(call_api(client, p, system, [{"role": "user", "content": user}], log_call))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[agent.engine] {p.model} call failed ({exc}).")
+        raise ModelUnavailable(_failed_reason(p, exc)) from exc
+
+
 # --------------------------------------------------------------------------- #
 # Public entry point
 # --------------------------------------------------------------------------- #
 def recommend(messages: List[ChatMessage], context: RecommendContext,
               model: Optional[str] = None) -> RecommendResponse:
-    """Answer one recommend request and append it to the prompt log."""
+    """Answer one recommend request and append it to the prompt log.
+
+    ``model`` is the chatbot dropdown value ("gpt", "gemini", "claude", "qwen");
+    a missing or unknown value uses the default provider.
+    """
     context = context or RecommendContext()
+    provider = providers.get(model)
     log: Dict[str, Any] = {
         "id": uuid.uuid4().hex[:8],
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "selected_model": model,
+        "provider": provider.key,
         "context": _dump(context),
         "messages_from_ui": [_dump(m) for m in messages],
         "llm_calls": [],
     }
     started = time.time()
     try:
-        response = _recommend(messages, context, model, log)
+        response = _recommend(messages, context, provider, log)
         log["result"] = _dump(response)
         return response
     except Exception as exc:
@@ -378,43 +394,29 @@ def recommend(messages: List[ChatMessage], context: RecommendContext,
 
 
 def _recommend(messages: List[ChatMessage], context: RecommendContext,
-               model: Optional[str], log: Dict[str, Any]) -> RecommendResponse:
+               p: Provider, log: Dict[str, Any]) -> RecommendResponse:
     meta = grounding.get_dataset_metadata(context.datasetId)
     desc = catalog.describe_tool(context.category, context.method) if context.category and context.method else None
 
-    if model == "qwen":
-        # Privacy mode: only the self-hosted model, never an external API.
-        client = _qwen_client()
-        if client is not None:
-            try:
-                # "none" disables Qwen3's thinking phase, which is slow on CPU.
-                return _llm(client, messages, context, desc, meta,
-                            model=QWEN_MODEL, source="qwen", effort="none", log=log,
-                            sampling=_qwen_sampling())
-            except Exception as exc:  # noqa: BLE001
-                print(f"[agent.engine] Qwen call failed ({exc}); falling back to heuristic.")
-        if desc is not None:
-            return _heuristic(desc, context, meta, note=_QWEN_OFFLINE_NOTE)
-        return RecommendResponse(
-            reply=("The local Qwen model could not be reached. Check that Ollama is running "
-                   f"and `{QWEN_MODEL}` is pulled."),
-            actions=[], source="unavailable",
-        )
-
-    client = _client()
-    if client is not None:
+    # Only the picked provider is ever called; on failure we fall back to the
+    # offline heuristic, never to a different provider.
+    client = providers.make_client(p)
+    if client is None:
+        reason = _no_key_reason(p) if p.key_env and not providers.read_key(p) else _failed_reason(p)
+    else:
         try:
-            return _llm(client, messages, context, desc, meta, log=log)
+            return _llm(client, p, messages, context, desc, meta, log=log)
         except Exception as exc:  # noqa: BLE001 - fall back rather than 500
-            print(f"[agent.engine] {MODEL} call failed ({exc}); falling back.")
+            print(f"[agent.engine] {p.model} call failed ({exc}); falling back to heuristic.")
+            reason = _failed_reason(p, exc)
 
     if desc is not None:
-        return _heuristic(desc, context, meta)
+        return _heuristic(desc, context, meta, note=_offline_note(reason))
 
     # No schema and no LLM: we can only acknowledge.
     return RecommendResponse(
-        reply=("The AI assistant isn't fully configured (no `OPENAI_API_KEY` on the API "
-               "service), and there's no tool context to recommend parameters for. Open a "
-               "specific tool and use **Recommend parameters** to get schema-based suggestions."),
+        reply=(f"The AI assistant could not answer: {reason} There's also no tool context "
+               "to recommend parameters for. Open a specific tool and use **Recommend "
+               "parameters** to get schema-based suggestions."),
         actions=[], source="unavailable",
     )

@@ -125,9 +125,10 @@ services:
     secrets:
       - rabbitmq_password
       - redis_password
-      # Reused by the parameter-recommendation agent (GPT-5.6 Luna). Mounted at
-      # /run/secrets/openai_api_key; engine also accepts OPENAI_API_KEY from .env.
+      # Reused by the parameter-recommendation agent for the chatbot's GPT and
+      # Gemini options; the engine also accepts the keys from .env.
       - openai_api_key
+      - gemini_api_key
 
   worker:
     build:

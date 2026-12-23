@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const OpenAI = require('openai');
-const { GoogleGenerativeAI } = require("@google/generative-ai");
+const Anthropic = require('@anthropic-ai/sdk');
 const multer = require('multer');
 const pdf = require('pdf-parse');
 const officeParser = require('officeparser');
@@ -57,10 +57,100 @@ async function sync_chat(userId, role, msg) {
     }
 }
 
-// Initialize OpenAI client
-// Note: It's best practice to use environment variables for API keys
-// For now, we'll try to read from process.env, but placeholders are here if needed.
-// Users should add OPENAI_API_KEY and GEMINI_API_KEY to their .env file.
+const SYSTEM_PROMPT = "You are an expert bioinformatician specializing in single-cell RNA sequencing (scRNA-seq).";
+const CHAT_EFFORT = process.env.CHAT_REASONING_EFFORT || 'low';
+
+// One entry per chatbot dropdown option. "Recommend parameters" (api/agent/providers.py)
+// reads the same environment variables, so the model a user picks answers both.
+// GPT, Gemini and Qwen use the OpenAI SDK (Gemini and Ollama serve OpenAI-compatible
+// APIs); Claude uses the Anthropic SDK.
+const PROVIDERS = {
+    gpt: {
+        vendor: 'OpenAI', role: 'ChatGPT', api: 'openai', keyEnv: 'OPENAI_API_KEY',
+        model: process.env.OPENAI_MODEL || process.env.AGENT_MODEL || 'gpt-5.6-terra',
+        effort: CHAT_EFFORT,
+    },
+    gemini: {
+        vendor: 'Google', role: 'Gemini', api: 'openai', keyEnv: 'GEMINI_API_KEY',
+        model: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
+        baseURL: process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/',
+        effort: CHAT_EFFORT,
+    },
+    claude: {
+        vendor: 'Anthropic', role: 'Claude', api: 'anthropic', keyEnv: 'ANTHROPIC_API_KEY',
+        model: process.env.CLAUDE_MODEL || 'claude-haiku-5-5',
+        effort: CHAT_EFFORT,
+    },
+    // Self-hosted via Ollama, for users who don't want their data sent to an
+    // external provider.
+    qwen: {
+        vendor: 'Ollama', role: 'Qwen', api: 'openai', keyEnv: null, local: true,
+        model: process.env.QWEN_MODEL || 'qwen3.5:0.8b',
+        baseURL: process.env.OLLAMA_BASE_URL || 'http://host.docker.internal:11434/v1',
+        effort: 'none', // skip the thinking phase, slow on CPU
+        // The model's Ollama preset is temperature 1 (tuned for thinking mode);
+        // a lower value suits non-thinking chat.
+        temperature: parseFloat(process.env.QWEN_CHAT_TEMPERATURE || '0.7'),
+        timeout: 180 * 1000, // local CPU inference is slow
+    },
+};
+
+async function chatOpenAICompatible(provider, apiKey, text, imagePart) {
+    const client = new OpenAI({
+        apiKey: apiKey || 'ollama', // Ollama ignores the key, but the SDK requires one
+        baseURL: provider.baseURL,
+        ...(provider.timeout && { timeout: provider.timeout, maxRetries: 0 }),
+    });
+    const content = imagePart
+        ? [
+            { type: "text", text },
+            { type: "image_url", image_url: { url: `data:${imagePart.mimeType};base64,${imagePart.data}` } },
+        ]
+        : text;
+    const messages = [
+        { role: "system", content: SYSTEM_PROMPT },
+        { role: "user", content },
+    ];
+    const completion = await client.chat.completions.create({
+        model: provider.model,
+        messages,
+        reasoning_effort: provider.effort,
+        ...(provider.temperature !== undefined && { temperature: provider.temperature }),
+    });
+    const reply = (completion.choices[0].message.content || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    return { messages, reply };
+}
+
+async function chatAnthropic(provider, apiKey, text, imagePart) {
+    const client = new Anthropic({ apiKey });
+    const content = imagePart
+        ? [
+            { type: "image", source: { type: "base64", media_type: imagePart.mimeType, data: imagePart.data } },
+            { type: "text", text },
+        ]
+        : text;
+    const messages = [{ role: "user", content }];
+    const response = await client.messages.create({
+        model: provider.model,
+        max_tokens: 16000,
+        system: SYSTEM_PROMPT,
+        messages,
+        output_config: { effort: provider.effort },
+    });
+    const reply = response.stop_reason === 'refusal'
+        ? 'Sorry, I can\'t help with that request.'
+        : response.content.filter(b => b.type === 'text').map(b => b.text).join('').trim();
+    return { messages: [{ role: "system", content: SYSTEM_PROMPT }, ...messages], reply };
+}
+
+// 429 rate limit, 503 unavailable (e.g. Gemini "high demand"), 529 Anthropic overloaded.
+const BUSY_STATUSES = new Set([429, 503, 529]);
+
+function isConnectionError(error) {
+    return error instanceof OpenAI.APIConnectionError
+        || error instanceof Anthropic.APIConnectionError
+        || error.code === 'ECONNREFUSED';
+}
 
 router.post('/', upload.single('file'), async (req, res) => {
     let { userId, message, model } = req.body;
@@ -69,9 +159,18 @@ router.post('/', upload.single('file'), async (req, res) => {
     console.log(`[Chat API] User ID: ${userId}`);
     console.log(`[Chat API] Received request for model: ${model}`);
 
-    // Log key presence (checking length to be safe against empty strings)
-    console.log(`[Chat API] OpenAI Key present: ${process.env.OPENAI_API_KEY ? 'Yes' : 'No'}`);
-    console.log(`[Chat API] Gemini Key present: ${process.env.GEMINI_API_KEY ? 'Yes' : 'No'}`);
+    const provider = PROVIDERS[model];
+    if (!provider) {
+        return res.status(400).json({ error: 'Invalid model selection' });
+    }
+    const apiKey = provider.keyEnv ? process.env[provider.keyEnv] : null;
+    console.log(`[Chat API] Using ${provider.model}; key present: ${provider.keyEnv ? (apiKey ? 'Yes' : 'No') : 'not needed'}`);
+    if (provider.keyEnv && !apiKey) {
+        return res.status(503).json({
+            error: 'AI Provider Error',
+            details: `No API key is configured for ${provider.vendor}. Set ${provider.keyEnv} in .env.`,
+        });
+    }
     // console.log("message: ", message);
     // console.log("file: ", file ? file.originalname : 'No file attached');
 
@@ -158,138 +257,35 @@ router.post('/', upload.single('file'), async (req, res) => {
             }
         }
 
-        let reply = '';
+        const chat = provider.api === 'anthropic' ? chatAnthropic : chatOpenAICompatible;
+        const { messages, reply } = await chat(provider, apiKey, message + fileContext, imagePart);
+        await sync_chat(userId, 'user', messages);
+        await sync_chat(userId, provider.role, reply);
 
-        if (model === 'gpt') {
-            const openai = new OpenAI({
-                apiKey: process.env.OPENAI_API_KEY,
-            });
-
-            const messages = [
-                {
-                    role: "system",
-                    content: "You are an expert bioinformatician specializing in single-cell RNA sequencing (scRNA-seq)."
-                }
-            ];
-
-            if (imagePart) {
-                messages.push({
-                    role: "user",
-                    content: [
-                        { type: "text", text: message },
-                        {
-                            type: "image_url",
-                            image_url: {
-                                "url": `data:${imagePart.mimeType};base64,${imagePart.data}`
-                            }
-                        }
-                    ]
-                });
-            } else {
-                messages.push({ role: "user", content: message + fileContext });
-            }
-
-            const completion = await openai.chat.completions.create({
-                messages: messages,
-                model: "gpt-4o", // or gpt-4
-            });
-            // console.log("Reply:", completion.choices[0].message.content);
-            reply = completion.choices[0].message.content;
-            await sync_chat(userId, 'user', messages);
-            await sync_chat(userId, 'ChatGPT', reply);
-        } else if (model === 'qwen') {
-            // Self-hosted Qwen via Ollama's OpenAI-compatible API, for users who
-            // don't want their data sent to an external provider.
-            const qwen = new OpenAI({
-                baseURL: process.env.OLLAMA_BASE_URL || 'http://host.docker.internal:11434/v1',
-                apiKey: 'ollama', // ignored by Ollama, but required by the SDK
-                timeout: 180 * 1000,
-                maxRetries: 0,
-            });
-
-            const messages = [
-                {
-                    role: "system",
-                    content: "You are an expert bioinformatician specializing in single-cell RNA sequencing (scRNA-seq)."
-                }
-            ];
-
-            // Qwen 3.5 models read images, so attach them the same way as for GPT.
-            if (imagePart) {
-                messages.push({
-                    role: "user",
-                    content: [
-                        { type: "text", text: message },
-                        {
-                            type: "image_url",
-                            image_url: {
-                                "url": `data:${imagePart.mimeType};base64,${imagePart.data}`
-                            }
-                        }
-                    ]
-                });
-            } else {
-                messages.push({ role: "user", content: message + fileContext });
-            }
-
-            const completion = await qwen.chat.completions.create({
-                messages: messages,
-                model: process.env.QWEN_MODEL || 'qwen3.5:0.8b',
-                reasoning_effort: 'none', // skip the thinking phase, slow on CPU
-                // The model's Ollama preset is temperature 1 (tuned for thinking mode);
-                // a lower value suits non-thinking chat.
-                temperature: parseFloat(process.env.QWEN_CHAT_TEMPERATURE || '0.7'),
-            });
-            reply = (completion.choices[0].message.content || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
-            await sync_chat(userId, 'user', messages);
-            await sync_chat(userId, 'Qwen', reply);
-        } else if (model === 'gemini') {
-            const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-            // Use gemini-1.5-flash-001 for specific version compatibility
-            console.log("Using Gemini Model: gemini-flash-latest");
-            const geminiModel = genAI.getGenerativeModel({
-                model: "gemini-flash-latest",
-                systemInstruction: "You are an expert bioinformatician specializing in single-cell RNA sequencing (scRNA-seq)."
-            });
-
-            let prompt = message + fileContext;
-            let result;
-
-            if (imagePart) {
-                // Gemini format for inline data
-                const image = {
-                    inlineData: {
-                        data: imagePart.data,
-                        mimeType: imagePart.mimeType,
-                    },
-                };
-                result = await geminiModel.generateContent([prompt, image]);
-            } else {
-                result = await geminiModel.generateContent(prompt);
-            }
-
-            const response = await result.response;
-            reply = response.text();
-
-            await sync_chat(userId, 'user', prompt);
-            await sync_chat(userId, 'Gemini', reply);
-
-        } else {
-            return res.status(400).json({ error: 'Invalid model selection' });
-        }
-
-        res.json({ reply });
+        res.json({ reply, model: provider.model });
 
     } catch (error) {
         console.error('Chat API Error:', error);
-        if (model === 'qwen' && (error.code === 'ECONNREFUSED' || error.name === 'APIConnectionError' || error.constructor?.name === 'APIConnectionError')) {
-            return res.status(503).json({ error: 'AI Provider Error', details: 'Could not reach the local Qwen model. Check that Ollama is running.' });
+        if (isConnectionError(error)) {
+            const details = provider.local
+                ? 'Could not reach the local Qwen model. Check that Ollama is running.'
+                : `Could not reach ${provider.vendor}. Please try again.`;
+            return res.status(503).json({ error: 'AI Provider Error', details });
         }
         if (error.response) {
             console.error('Chat API Error Response:', error.response.data);
         }
 
         const status = error.status || 500;
+        // Overload and rate limits are temporary. Say so plainly: Gemini returns
+        // its error body as a JSON array, which the OpenAI SDK can't read, so its
+        // message would otherwise be "503 status code (no body)".
+        if (BUSY_STATUSES.has(status)) {
+            return res.status(503).json({
+                error: 'AI Provider Error',
+                details: `${provider.vendor} (${provider.model}) is overloaded or rate-limited right now (HTTP ${status}). Try again in a minute or pick another model.`,
+            });
+        }
         // Return more specific error message if possible
         const errorMessage = error.message || 'Failed to fetch response from AI provider';
         res.status(status).json({ error: 'AI Provider Error', details: errorMessage });

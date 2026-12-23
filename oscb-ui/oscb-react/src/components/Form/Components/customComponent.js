@@ -23,9 +23,21 @@ class MyForm extends Component {
       message: '',
       hasMessage: false,
       isAdmin: false,
-      username: ''
+      username: '',
+      agentQcDatasetId: null, // set after a My Data upload is saved
+      agentQcReview: false,
     };
   }
+
+  // After an upload: run all four QC tools with the agent (QC tools page) or skip.
+  runAgentQc = () => {
+    const { agentQcDatasetId, agentQcReview } = this.state;
+    window.location.href = `/mydata/tools?agentQc=${encodeURIComponent(agentQcDatasetId)}&review=${agentQcReview ? 1 : 0}`;
+  };
+
+  skipAgentQc = () => {
+    window.location.href = "/mydata";
+  };
 
   componentDidMount() {
     const { taskData } = this.props;
@@ -331,9 +343,8 @@ class MyForm extends Component {
           }));
 
           if (flow === "uploadMyData") {
-            setTimeout(() => {
-              window.location.href = "/mydata";
-            }, 2000);
+            // Offer the agent QC group instead of going straight to My Data.
+            this.setState({ agentQcDatasetId: formData.Id });
           }
 
         })
@@ -462,6 +473,23 @@ class MyForm extends Component {
                   <p>{message}</p>
                 </div>
               </div>)}
+
+            {this.state.agentQcDatasetId && (
+              <div style={{ border: '1px solid #0f766e', borderRadius: '10px', padding: '14px 16px', margin: '0 0 16px', background: '#f0fdfa' }}>
+                <p style={{ margin: '0 0 6px', fontWeight: 600 }}>Dataset created. Run quality control with the AI agent?</p>
+                <p style={{ margin: '0 0 10px', fontSize: '13px', color: '#475569' }}>
+                  The agent picks parameters for Scanpy, Seurat, Dropkick and Bioconductor QC, runs the four tools one
+                  after another, then compares the results in the assistant panel and suggests one.
+                </p>
+                <label style={{ fontSize: '13px', display: 'inline-flex', alignItems: 'center', gap: '6px', marginRight: '16px' }}>
+                  <input type="checkbox" checked={this.state.agentQcReview}
+                    onChange={(e) => this.setState({ agentQcReview: e.target.checked })} />
+                  Review parameters first
+                </label>
+                <button type="button" className="btn btn-info button" onClick={this.runAgentQc}>Run QC with the agent</button>
+                <button type="button" className="btn btn-info button" style={{ marginLeft: '8px' }} onClick={this.skipAgentQc}>Not now</button>
+              </div>
+            )}
 
             <div>
               <h2 className="form-title">Metadata</h2>

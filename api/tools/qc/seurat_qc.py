@@ -62,5 +62,6 @@ def run_seurat_qc(input, unique_id, output, assay='RNA', min_genes=200, max_gene
 
     except Exception as e:
         redislogger.error(unique_id, f"An error happened while running Seurat QC: {e}.")
+        raise  # so run_qc records the job as failed
 
     return default_assay, assay_names, output, adata_path, adata, ddl_assay_names, tools

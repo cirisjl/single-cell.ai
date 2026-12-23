@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import pandas as pd
 import scanpy as sc
@@ -33,7 +34,9 @@ def run_dropkick_qc(adata, unique_id, n_neighbors=30, n_pcs=10, resolution=0.5, 
     # Run dropkick pipeline function
     redislogger.info(unique_id, "Run dropkick pipeline function.")
     qc_plt = dk.qc_summary(adata)
-    adata_model = dk.dropkick(adata, n_jobs=5)
+    # Each job is a process with its own copy of the data; lower DROPKICK_N_JOBS
+    # on machines with little memory.
+    adata_model = dk.dropkick(adata, n_jobs=int(os.getenv("DROPKICK_N_JOBS", "5")))
     score_plt = dk.score_plot(adata)
     dk.coef_inventory(adata)
     coef_plt = dk.coef_plot(adata)

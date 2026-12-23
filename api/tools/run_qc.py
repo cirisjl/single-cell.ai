@@ -19,6 +19,26 @@ from utils.mongodb import generate_process_id, pp_result_exists, create_pp_resul
 from exceptions.custom_exceptions import CeleryTaskException
 from datetime import datetime
 
+
+def r_error(stderr):
+    """The error from a failed `R -e` run, e.g. "Error in `retrieveFeatureInfo()`: ! cannot
+    find 'SYMBOL' (at bioconductor_qc.Rmd:121-136 [Highly expressed genes])", or None."""
+    lines = [line.strip() for line in (stderr or "").splitlines()]
+    start = next((i for i, line in enumerate(lines) if line.startswith("Error")), None)
+    if start is None:
+        return None
+    message = []
+    for line in lines[start:]:
+        if line.startswith(("Backtrace", "Quitting from", "Execution halted")):
+            break
+        if line:
+            message.append(line)
+    text = " ".join(message)
+    where = next((line[len("Quitting from "):] for line in lines if line.startswith("Quitting from")), None)
+    if where:
+        text += f" (at {where})"
+    return text[:500]
+
 def run_qc(job_id, ds:dict, fig_path=None, random_state=0, wf=False):
     pp_results = []
     process_ids = []
@@ -385,6 +405,8 @@ def run_qc(job_id, ds:dict, fig_path=None, random_state=0, wf=False):
                         # upsert_jobs(results)
                         return results
 
+                    if adata is None:
+                        raise RuntimeError("Seurat QC did not write its AnnData file.")
                     if adata is not None:
                         if do_umap:
                             redislogger.info(job_id, "Computing PCA, neighborhood graph, tSNE, UMAP, and 3D UMAP")
@@ -421,8 +443,11 @@ def run_qc(job_id, ds:dict, fig_path=None, random_state=0, wf=False):
                             "Status": "Failure"
                         }
                     )
-                    os.remove(output_path)
-                    os.remove(adata_path)
+                    # Remove this run's partial output. Not adata_path: when run_seurat_qc
+                    # fails it still holds the input's .h5ad path, i.e. the dataset itself.
+                    for path in (output_path, change_file_extension(output_path, 'h5ad')):
+                        if os.path.exists(path):
+                            os.remove(path)
                     if not wf:
                         raise CeleryTaskException(detail)
             if assay_names is None:
@@ -459,7 +484,10 @@ def run_qc(job_id, ds:dict, fig_path=None, random_state=0, wf=False):
                     bioconductor_path = os.path.abspath(relative_path)
                     
                     # bioconductor_path = os.path.abspath("qc/bioconductor_qc.Rmd")
-                    s = subprocess.call([f"R -e \"rmarkdown::render('{bioconductor_path}', params=list(dataset='{ds['dataset']}', input_path='{input_path}', idtype='{ds['idtype']}', colour_by='{parameters['colour_by']}', shape_by_1='{parameters['shape_by_1']}', shape_by_2='{parameters['shape_by_2'] }', output='{output_path}', adata_path='{adata_path}', species='{species}', output_format='SingleCellExperiment', n_hvg={parameters['n_top_genes']}), output_file='{report_path}')\""], shell = True)
+                    # The report only recognizes upper-case ID types ("SYMBOL", "ENSEMBL", ...).
+                    idtype = (ds.get('idtype') or 'SYMBOL').upper()
+                    r = subprocess.run([f"R -e \"rmarkdown::render('{bioconductor_path}', params=list(dataset='{ds['dataset']}', input_path='{input_path}', idtype='{idtype}', colour_by='{parameters['colour_by']}', shape_by_1='{parameters['shape_by_1']}', shape_by_2='{parameters['shape_by_2'] }', output='{output_path}', adata_path='{adata_path}', species='{species}', output_format='SingleCellExperiment', n_hvg={parameters['n_top_genes']}), output_file='{report_path}')\""], shell = True, stderr=subprocess.PIPE, text=True)
+                    sys.__stderr__.write(r.stderr) # Keep R's messages in the worker log
                     # redislogger.info(job_id, s)
 
                     if os.path.exists(adata_path):
@@ -488,7 +516,7 @@ def run_qc(job_id, ds:dict, fig_path=None, random_state=0, wf=False):
                         # adata.write_h5ad(adata_path, compression='gzip')
                         adata_path, zarr_output = save_anndata(adata, adata_path, zarr=True, n_hvg=n_hvg)
                     else:
-                        raise ValueError("AnnData file does not exist due to the failure of Bioconductor QC.")
+                        raise ValueError(f"The Bioconductor report failed: {r_error(r.stderr) or 'it did not write its AnnData file.'}")
                     
                     redislogger.info(job_id, "Retrieving metadata and embeddings from AnnData object.")
                     qc_results = get_metadata_from_anndata(adata, pp_stage, process_id, process, method, parameters, md5, adata_path=adata_path, sce_path=output_path, zarr_path=zarr_output)

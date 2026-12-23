@@ -21,6 +21,7 @@ import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import { visit } from 'unist-util-visit';
 import { getCookie } from '../../utils/utilFunctions';
+import QcGroupCard from './QcGroupCard';
 const jwtToken = getCookie('jwtToken');
 
 // --- Styled Components ---
@@ -605,6 +606,16 @@ const ImagePreview = styled.img`
 
 // --- Component ---
 
+// Shown until GET /agent/models answers (or if it fails). The endpoint names the
+// exact model behind each option; the free-form chat and Recommend parameters
+// both use the selected one.
+const FALLBACK_MODEL_OPTIONS = [
+  { id: 'gpt', label: 'GPT (OpenAI)' },
+  { id: 'gemini', label: 'Gemini (Google)' },
+  { id: 'claude', label: 'Claude (Anthropic)' },
+  { id: 'qwen', label: 'Qwen (Local, private)' },
+];
+
 const Chatbot = (props = null) => {
   // `presetQuestions` historically was the whole props object; keep that alias so
   // the existing preset-question resolution below is unchanged.
@@ -613,11 +624,14 @@ const Chatbot = (props = null) => {
   const onApplyParameters = props?.onApplyParameters || null;   // apply a recommendation onto the form
   const assistantRequest = props?.assistantRequest || null;     // {nonce, prompt, context} from the "Recommend parameters" button
   const lastNonceRef = useRef(null);
+  const qcGroupRequest = props?.qcGroupRequest || null;         // {nonce, datasetId, userID, review, ...} from "Run all 4 QC tools"
+  const lastQcNonceRef = useRef(null);
 
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [selectedModel, setSelectedModel] = useState('gpt'); // 'gpt', 'gemini' or 'qwen'
+  const [selectedModel, setSelectedModel] = useState('gpt'); // 'gpt', 'gemini', 'claude' or 'qwen'
+  const [modelOptions, setModelOptions] = useState(FALLBACK_MODEL_OPTIONS);
   const [selectedFile, setSelectedFile] = useState(null);
   const [isMinimized, setIsMinimized] = useState(() => {
     const savedState = localStorage.getItem('chatbot_minimized');
@@ -687,6 +701,15 @@ const Chatbot = (props = null) => {
       catch (e) { console.error(e); }
     };
     fetchUserInfo();
+  }, []);
+
+  // Dropdown labels with the exact model behind each option, e.g. "GPT-5.6 Terra (OpenAI)".
+  useEffect(() => {
+    axios.get(`${CELERY_BACKEND_API}/agent/models`)
+      .then(({ data }) => {
+        if (Array.isArray(data?.models) && data.models.length) setModelOptions(data.models);
+      })
+      .catch(() => {}); // keep the fallback labels
   }, []);
 
   // Save chat history to localStorage whenever messages update
@@ -864,8 +887,7 @@ const Chatbot = (props = null) => {
   // --- Parameter-recommendation flow (tool pages only) -------------------------
   // Calls the FastAPI agent endpoint, which returns a natural-language reply plus
   // optional `prefill_form` actions. This is separate from the free-form chat
-  // above (which still uses the Node GPT-4o/Gemini route), so existing behavior
-  // is untouched.
+  // above (the Node route), but both use the model selected in the dropdown.
   const runRecommend = async (userText, contextOverride) => {
     const text = (userText || '').trim();
     if (!text) return;
@@ -885,7 +907,7 @@ const Chatbot = (props = null) => {
         // dataset, schema and form values, not anchored on earlier chat.
         messages: [{ role: 'user', content: text }],
         context: contextOverride || null,
-        model: selectedModel, // 'qwen' keeps the request on the self-hosted model
+        model: selectedModel, // the API calls only this model ('qwen' stays self-hosted)
       };
       const { data } = await axios.post(`${CELERY_BACKEND_API}/agent/recommend`, payload, {
         headers: { 'Content-Type': 'application/json' },
@@ -934,6 +956,54 @@ const Chatbot = (props = null) => {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assistantRequest]);
+
+  // --- Agent QC group (QC tools page, or right after an upload) ---------------
+  // The selected model picks parameters for all four QC tools and the API starts
+  // the jobs (unless the user asked to review first). The reply is a card that
+  // follows the jobs and then shows the comparison and summary.
+  const startQcGroup = async ({ nonce, ...request }) => {
+    const name = request.dataset || request.datasetId;
+    setMessages(prev => [...prev, {
+      role: 'user',
+      content: `Run all 4 QC tools on ${name}${request.review ? ', and let me review the parameters first' : ''}.`,
+    }]);
+    setIsLoading(true);
+    abortControllerRef.current = new AbortController();
+    try {
+      const { data } = await axios.post(`${CELERY_BACKEND_API}/agent/qc-group`,
+        { ...request, model: selectedModel },
+        { headers: { 'Content-Type': 'application/json' }, signal: abortControllerRef.current.signal });
+      setMessages(prev => [...prev, {
+        role: 'assistant',
+        type: 'qc_group',
+        groupId: data.group_id,
+        notice: data.already_running
+          ? `A QC group was already running on ${data.dataset}; showing it instead of starting a second one.` : null,
+        // Used by the chat download; the card itself loads the group from the API.
+        content: `Agent QC group ${data.group_id}: Scanpy, Seurat, Dropkick and Bioconductor QC on ${data.dataset}, parameters by ${data.model_label}.`,
+      }]);
+    } catch (error) {
+      const content = axios.isCancel(error)
+        ? 'Stopped waiting. If the agent had already started the QC jobs, they will still appear in My Tasks.'
+        : `Sorry, I could not start the QC tools. ${error.response?.data?.detail
+          || (error.response ? `The API service returned an error (HTTP ${error.response.status}).`
+            : 'The API service is not responding. After a restart it can take a few minutes to become ready.')}`;
+      setMessages(prev => [...prev, { role: 'assistant', content }]);
+    } finally {
+      setIsLoading(false);
+      abortControllerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    const req = qcGroupRequest;
+    if (req && req.nonce && req.nonce !== lastQcNonceRef.current) {
+      lastQcNonceRef.current = req.nonce;
+      setIsMinimized(false);
+      startQcGroup(req);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qcGroupRequest]);
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -1076,6 +1146,7 @@ const Chatbot = (props = null) => {
 
               {/* Bubble */}
               <Bubble $isUser={msg.role === 'user'}>
+                {msg.type === 'qc_group' ? <QcGroupCard groupId={msg.groupId} notice={msg.notice} /> : (
                 <ReactMarkdown
                   remarkPlugins={[remarkGfm, remarkMath]}
                   rehypePlugins={[rehypeGithubAlerts, rehypeKatex, rehypeMinifyHtml]}
@@ -1149,6 +1220,7 @@ const Chatbot = (props = null) => {
                     }
                   }}
                 />
+                )}
                 {msg.role !== 'user' && Array.isArray(msg.actions) && msg.actions.length > 0 && (
                   <div style={{ marginTop: '10px', borderTop: '1px dashed #e2e8f0', paddingTop: '10px' }}>
                     <button
@@ -1312,9 +1384,11 @@ const Chatbot = (props = null) => {
               value={selectedModel}
               onChange={(e) => setSelectedModel(e.target.value)}
             >
-              <option value="gpt">GPT-4o (OpenAI)</option>
-              <option value="gemini">Gemini Flash (Latest) (Google)</option>
-              <option value="qwen">Qwen (Local, private)</option>
+              {modelOptions.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}{m.configured === false ? ' (no API key)' : ''}
+                </option>
+              ))}
             </ModelSelect>
             <IconWrapper>
               <FontAwesomeIcon icon={faRotateRight} rotation={90} size="xs" />

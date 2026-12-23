@@ -47,7 +47,7 @@ FROM stormgod/oscb-cuda126-r45-seurat440:1.2.3
 
 WORKDIR /app
 
-RUN pip install --no-cache-dir "openai>=1.40.0"
+RUN pip install --no-cache-dir "openai>=1.40.0" "anthropic>=1.0"
 
 COPY api/ .
 

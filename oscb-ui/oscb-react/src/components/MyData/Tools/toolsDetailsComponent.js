@@ -76,6 +76,10 @@ export default function ToolsDetailsComponent(props) {
   const [formErrors, setFormErrors] = useState({});
   // Drives the chatbot's parameter-recommendation flow (bumped by the button below).
   const [assistantRequest, setAssistantRequest] = useState(null);
+  // Drives the chatbot's agent QC group: all four QC tools on the selected dataset.
+  const [qcGroupRequest, setQcGroupRequest] = useState(null);
+  const [qcGroupReview, setQcGroupReview] = useState(false);
+  const agentQcHandled = React.useRef(false);
 
   // Deep-ish merge: incoming top-level keys overwrite, but nested param groups
   // (e.g. qc_params) are merged field-by-field so we only change what was recommended.
@@ -119,6 +123,47 @@ export default function ToolsDetailsComponent(props) {
       },
     });
   };
+
+  // "Run all 4 QC tools with agent": hand the dataset to the chatbot, which asks
+  // the API to pick parameters for each QC tool and run them.
+  const startQcGroup = (request) => {
+    isUserAuth(jwtToken).then((authData) => {
+      if (!authData.isAuth) {
+        navigate("/routing");
+        return;
+      }
+      setQcGroupRequest({ ...request, userID: authData.username, nonce: Date.now() });
+    }).catch((error) => {
+      console.error(error);
+      setErrorMessage('Could not verify your login to start the QC tools.');
+    });
+  };
+
+  const runAgentQc = () => {
+    const dataset = Object.values(selectedDatasets)[0];
+    if (!dataset) return;
+    const input = dataset.selectedSubItem?.adata_path || dataset.adata_path;
+    startQcGroup({
+      datasetId: dataset.Id,
+      dataset: dataset.Title,
+      input,
+      output: input ? extractDir(input) + "/quality_control" : undefined,
+      species: getSpeciesArray(selectedDatasets)[0] || '',
+      organ_part: getOrganPartArray(selectedDatasets)[0] || '',
+      review: qcGroupReview,
+    });
+  };
+
+  // Arriving from an upload with "Run QC with the agent": only the dataset Id is
+  // known here; the API looks up the rest.
+  useEffect(() => {
+    const req = props.agentQcRequest;
+    if (req?.datasetId && filterCategory === 'quality_control' && !agentQcHandled.current) {
+      agentQcHandled.current = true;
+      startQcGroup({ datasetId: req.datasetId, review: !!req.review });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.agentQcRequest, filterCategory]);
 
   useEffect(() => {
     setPresetQuestions([
@@ -882,6 +927,35 @@ export default function ToolsDetailsComponent(props) {
         </div>
       )}
 
+      {filterSchema && filterCategory === 'quality_control' && (
+        <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '12px', margin: '0 0 10px' }}>
+          <label style={{ fontSize: '13px', color: '#475569', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <input type="checkbox" checked={qcGroupReview} onChange={(e) => setQcGroupReview(e.target.checked)} />
+            Review parameters first
+          </label>
+          <button
+            type="button"
+            onClick={runAgentQc}
+            disabled={Object.keys(selectedDatasets).length === 0}
+            title={Object.keys(selectedDatasets).length === 0
+              ? 'Select a dataset first'
+              : 'The AI assistant picks parameters for Scanpy, Seurat, Dropkick and Bioconductor QC, runs them one after another, and compares the results'}
+            style={{
+              background: Object.keys(selectedDatasets).length === 0 ? '#e2e8f0' : 'white',
+              color: Object.keys(selectedDatasets).length === 0 ? '#94a3b8' : '#0f766e',
+              border: `1px solid ${Object.keys(selectedDatasets).length === 0 ? '#e2e8f0' : '#0f766e'}`,
+              borderRadius: '10px',
+              padding: '10px 16px',
+              fontSize: '14px',
+              fontWeight: 600,
+              cursor: Object.keys(selectedDatasets).length === 0 ? 'not-allowed' : 'pointer',
+            }}
+          >
+            Run all 4 QC tools with agent
+          </button>
+        </div>
+      )}
+
       {filterSchema && UIfilterSchema ? (
         <div className="form-component">
           <Form
@@ -901,6 +975,7 @@ export default function ToolsDetailsComponent(props) {
         presetQuestions={presetQuestions}
         onApplyParameters={onApplyParameters}
         assistantRequest={assistantRequest}
+        qcGroupRequest={qcGroupRequest}
       />
     </div>
   )
